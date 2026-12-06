@@ -1,6 +1,7 @@
 using NUnit.Framework;
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading.Tasks;
 using Zed.EntityFrameworkCore.Test;
 using Zed.EntityFrameworkCore.Tests.InitDb;
@@ -123,6 +124,71 @@ namespace Zed.EntityFrameworkCore.Tests {
                 Assert.That(result2, Is.Null);
             }
 
+        }
+
+        // Regression: once the first root scope is disposed, the manager still hands out
+        // dependent scopes, and a dependent scope in implicit mode never saves on Commit.
+        [Test]
+        public void Start_TwoSequentialUnitsOfWork_BothChangesArePersisted() {
+            // Arrange
+            var unitOfWorkManager = EfCoreUnitOfWorkManager.Create(TestDbContext);
+
+            // Act
+            using (var unitOfWork = unitOfWorkManager.Start()) {
+                TestDbContext.Add(Tag.CreateBaseTag("tag1"));
+                unitOfWork.Commit();
+            }
+
+            using (var unitOfWork = unitOfWorkManager.Start()) {
+                TestDbContext.Add(Tag.CreateBaseTag("tag2"));
+                unitOfWork.Commit();
+            }
+
+            // Assert
+            TestDbContext.ChangeTracker.Clear();
+            Assert.That(TestDbContext.Tags.Count(), Is.EqualTo(2));
+        }
+
+        [Test]
+        public async Task StartAsync_TwoSequentialUnitsOfWork_BothChangesArePersisted() {
+            // Arrange
+            var unitOfWorkManager = EfCoreUnitOfWorkManager.Create(TestDbContext);
+
+            // Act
+            using (var unitOfWork = await unitOfWorkManager.StartAsync()) {
+                TestDbContext.Add(Tag.CreateBaseTag("tag1"));
+                await unitOfWork.CommitAsync();
+            }
+
+            using (var unitOfWork = await unitOfWorkManager.StartAsync()) {
+                TestDbContext.Add(Tag.CreateBaseTag("tag2"));
+                await unitOfWork.CommitAsync();
+            }
+
+            // Assert
+            TestDbContext.ChangeTracker.Clear();
+            Assert.That(TestDbContext.Tags.Count(), Is.EqualTo(2));
+        }
+
+        [Test]
+        public void Start_TwoSequentialUnitsOfWorkWithExplicitTransaction_BothChangesArePersisted() {
+            // Arrange
+            var unitOfWorkManager = EfCoreUnitOfWorkManager.CreateWithExplicitTransaction(TestDbContext);
+
+            // Act
+            using (var unitOfWork = unitOfWorkManager.Start()) {
+                TestDbContext.Add(Tag.CreateBaseTag("tag1"));
+                unitOfWork.Commit();
+            }
+
+            using (var unitOfWork = unitOfWorkManager.Start()) {
+                TestDbContext.Add(Tag.CreateBaseTag("tag2"));
+                unitOfWork.Commit();
+            }
+
+            // Assert
+            TestDbContext.ChangeTracker.Clear();
+            Assert.That(TestDbContext.Tags.Count(), Is.EqualTo(2));
         }
 
     }
