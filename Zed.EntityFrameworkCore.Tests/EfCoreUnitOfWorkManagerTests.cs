@@ -171,6 +171,33 @@ namespace Zed.EntityFrameworkCore.Tests {
         }
 
         [Test]
+        public void Start_NestedScopeInSecondUnitOfWork_RootRollbackDiscardsNestedChanges() {
+            // Arrange
+            var unitOfWorkManager = EfCoreUnitOfWorkManager.Create(TestDbContext);
+
+            using (var unitOfWork = unitOfWorkManager.Start()) {
+                TestDbContext.Add(Tag.CreateBaseTag("tag1"));
+                unitOfWork.Commit();
+            }
+
+            // Act
+            using (var unitOfWork = unitOfWorkManager.Start()) {
+                TestDbContext.Add(Tag.CreateBaseTag("tag2"));
+
+                using (var nestedScope = unitOfWorkManager.Start()) {
+                    TestDbContext.Add(Tag.CreateBaseTag("tag3"));
+                    nestedScope.Commit();
+                }
+
+                unitOfWork.Rollback();
+            }
+
+            // Assert
+            TestDbContext.ChangeTracker.Clear();
+            Assert.That(TestDbContext.Tags.Count(), Is.EqualTo(1));
+        }
+
+        [Test]
         public void Start_TwoSequentialUnitsOfWorkWithExplicitTransaction_BothChangesArePersisted() {
             // Arrange
             var unitOfWorkManager = EfCoreUnitOfWorkManager.CreateWithExplicitTransaction(TestDbContext);

@@ -15,9 +15,21 @@ namespace Zed.EntityFrameworkCore {
         private readonly Func<IUnitOfWork> dependentScopeFactory;
 
         /// <summary>
-        /// Tracks whether root scope has been created for this unit of work instance
+        /// The root scope of the current unit of work, or null when none has been started
         /// </summary>
-        private bool isRootScopeCreated;
+        /// <remarks>
+        /// A root scope is active until it is disposed. While it is active, <see cref="Start"/> hands out
+        /// dependent scopes; after it is disposed, the next <see cref="Start"/> begins a new root scope.
+        /// A scope that does not derive from <see cref="EfCoreUnitOfWork"/> can't report its disposal,
+        /// so it stays the root scope for the lifetime of this manager.
+        /// </remarks>
+        private IUnitOfWork? rootScope;
+
+        /// <summary>
+        /// Gets an indication whether a root scope is started and not yet disposed
+        /// </summary>
+        private bool IsRootScopeActive => rootScope is not null
+            && rootScope is not EfCoreUnitOfWork { IsDisposed: true };
 
         /// <inheritdoc/>
         public bool IsImplicitTransactionsEnabled { get; }
@@ -80,13 +92,7 @@ namespace Zed.EntityFrameworkCore {
 
         /// <inheritdoc/>
         public IUnitOfWork Start() {
-            var scope = !isRootScopeCreated
-                ? rootScopeFactory()
-                : dependentScopeFactory();
-
-            if (!isRootScopeCreated) {
-                isRootScopeCreated = true;
-            }
+            var scope = CreateScope();
 
             scope.BeginTransaction();
 
@@ -100,18 +106,24 @@ namespace Zed.EntityFrameworkCore {
         /// <inheritdoc/>
         public async Task<IUnitOfWork> StartAsync(CancellationToken cancellationToken) {
             cancellationToken.ThrowIfCancellationRequested();
-            var scope = !isRootScopeCreated
-               ? rootScopeFactory()
-               : dependentScopeFactory();
-
-            if (!isRootScopeCreated) {
-                isRootScopeCreated = true;
-            }
-
+            var scope = CreateScope();
 
             await scope.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
 
             return scope;
+        }
+
+        /// <summary>
+        /// Creates a dependent scope while a root scope is active, otherwise a new root scope
+        /// </summary>
+        /// <returns>Unit of work scope</returns>
+        private IUnitOfWork CreateScope() {
+            if (IsRootScopeActive) {
+                return dependentScopeFactory();
+            }
+
+            rootScope = rootScopeFactory();
+            return rootScope;
         }
 
         #endregion
