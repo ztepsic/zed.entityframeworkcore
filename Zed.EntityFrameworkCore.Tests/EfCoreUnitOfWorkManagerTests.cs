@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore;
 using NUnit.Framework;
 using System;
 using System.Collections.Generic;
@@ -16,80 +17,136 @@ namespace Zed.EntityFrameworkCore.Tests {
         public static IEnumerable<TestFixtureData> FixtureSources() => GetFixtureSources();
 
         [Test]
-        public void Start_NestedScopeRollbackThenRootCommit_BothChangesArePersisted() {
+        public void Start_NestedScopeRollbackThenRootCommit_CommitThrowsAndNothingIsPersisted() {
             // Arrange
-            Tag tag1 = Tag.CreateBaseTag("tag1");
-            Tag tag2 = Tag.CreateBaseTag("tag2");
-            Tag? result1;
-            Tag? result2;
+            var unitOfWorkManager = EfCoreUnitOfWorkManager.Create(TestDbContext);
 
             // Act
-            var unitOfWork = EfCoreUnitOfWorkManager.Create(TestDbContext);
-            using (var unitOfWorkRootScope = unitOfWork.Start()) {
-                TestDbContext.Add(tag1);
+            TestDelegate commit = () => {
+                using var unitOfWork = unitOfWorkManager.Start();
+                TestDbContext.Add(Tag.CreateBaseTag("tag1"));
 
-                using (var unitOfWorkScope = unitOfWork.Start()) {
-                    TestDbContext.Add(tag2);
-                    unitOfWorkScope.Rollback();
+                using (var nestedScope = unitOfWorkManager.Start()) {
+                    TestDbContext.Add(Tag.CreateBaseTag("tag2"));
+                    nestedScope.Rollback();
                 }
 
-                unitOfWorkRootScope.Commit();
-            }
-
-            using (var unitOfWorkRootScope = unitOfWork.Start()) {
-                result1 = TestDbContext.Tags.Find(1)!;
-                result2 = TestDbContext.Tags.Find(2)!;
-            }
-
+                TestDbContext.Add(Tag.CreateBaseTag("tag3"));
+                unitOfWork.Commit();
+            };
 
             // Assert
-
-            using (Assert.EnterMultipleScope()) {
-                Assert.That(result1, Is.Not.Null);
-                Assert.That(result1, Is.EqualTo(tag1));
-
-                Assert.That(result2, Is.Not.Null);
-                Assert.That(result2, Is.EqualTo(tag2));
-            }
-
+            Assert.Throws<InvalidOperationException>(commit);
+            TestDbContext.ChangeTracker.Clear();
+            Assert.That(TestDbContext.Tags.Count(), Is.Zero);
         }
 
         [Test]
-        public async Task StartAsync_NestedScopeRollbackThenRootCommit_BothChangesArePersisted() {
+        public async Task StartAsync_NestedScopeRollbackThenRootCommit_CommitThrowsAndNothingIsPersisted() {
             // Arrange
-            Tag tag1 = Tag.CreateBaseTag("tag1");
-            Tag tag2 = Tag.CreateBaseTag("tag2");
-            Tag? result1;
-            Tag? result2;
+            var unitOfWorkManager = EfCoreUnitOfWorkManager.Create(TestDbContext);
 
             // Act
-            var unitOfWorkManager = EfCoreUnitOfWorkManager.Create(TestDbContext);
-            using (var unitOfWork = await unitOfWorkManager.StartAsync()) {
-                TestDbContext.Add(tag1);
+            AsyncTestDelegate commit = async () => {
+                await using var unitOfWork = await unitOfWorkManager.StartAsync();
+                TestDbContext.Add(Tag.CreateBaseTag("tag1"));
 
-                using (var unitOfWorkScope = await unitOfWorkManager.StartAsync()) {
-                    TestDbContext.Add(tag2);
-                    await unitOfWorkScope.RollbackAsync();
+                await using (var nestedScope = await unitOfWorkManager.StartAsync()) {
+                    TestDbContext.Add(Tag.CreateBaseTag("tag2"));
+                    await nestedScope.RollbackAsync();
                 }
 
                 await unitOfWork.CommitAsync();
-            }
-
-            using (var unitOfWork = await unitOfWorkManager.StartAsync()) {
-                result1 = TestDbContext.Tags.Find(1)!;
-                result2 = TestDbContext.Tags.Find(2)!;
-            }
-
+            };
 
             // Assert
-            using (Assert.EnterMultipleScope()) {
-                Assert.That(result1, Is.Not.Null);
-                Assert.That(result1, Is.EqualTo(tag1));
+            Assert.ThrowsAsync<InvalidOperationException>(commit);
+            TestDbContext.ChangeTracker.Clear();
+            Assert.That(await TestDbContext.Tags.CountAsync(), Is.Zero);
+        }
 
-                Assert.That(result2, Is.Not.Null);
-                Assert.That(result2, Is.EqualTo(tag2));
+        [Test]
+        public void Start_NestedScopeRollbackWithExplicitTransaction_CommitThrowsAndNothingIsPersisted() {
+            // Arrange
+            var unitOfWorkManager = EfCoreUnitOfWorkManager.CreateWithExplicitTransaction(TestDbContext);
+
+            // Act
+            TestDelegate commit = () => {
+                using var unitOfWork = unitOfWorkManager.Start();
+                TestDbContext.Add(Tag.CreateBaseTag("tag1"));
+                TestDbContext.SaveChanges();
+
+                using (var nestedScope = unitOfWorkManager.Start()) {
+                    TestDbContext.Add(Tag.CreateBaseTag("tag2"));
+                    TestDbContext.SaveChanges();
+                    nestedScope.Rollback();
+                }
+
+                unitOfWork.Commit();
+            };
+
+            // Assert
+            Assert.Throws<InvalidOperationException>(commit);
+            TestDbContext.ChangeTracker.Clear();
+            Assert.That(TestDbContext.Tags.Count(), Is.Zero);
+        }
+
+        [Test]
+        public void Start_NestedScopeAfterNestedRollback_Throws() {
+            // Arrange
+            var unitOfWorkManager = EfCoreUnitOfWorkManager.Create(TestDbContext);
+            using var unitOfWork = unitOfWorkManager.Start();
+
+            using (var nestedScope = unitOfWorkManager.Start()) {
+                nestedScope.Rollback();
             }
 
+            // Act & Assert
+            Assert.Throws<InvalidOperationException>(() => unitOfWorkManager.Start());
+        }
+
+        [Test]
+        public void Start_NestedScopeDisposedWithoutCommit_RootCommitPersistsAllChanges() {
+            // Arrange
+            var unitOfWorkManager = EfCoreUnitOfWorkManager.Create(TestDbContext);
+
+            // Act
+            using (var unitOfWork = unitOfWorkManager.Start()) {
+                TestDbContext.Add(Tag.CreateBaseTag("tag1"));
+
+                using (var nestedScope = unitOfWorkManager.Start()) {
+                    TestDbContext.Add(Tag.CreateBaseTag("tag2"));
+                }
+
+                unitOfWork.Commit();
+            }
+
+            // Assert
+            TestDbContext.ChangeTracker.Clear();
+            Assert.That(TestDbContext.Tags.Count(), Is.EqualTo(2));
+        }
+
+        [Test]
+        public void Start_UnitOfWorkAfterRolledBackUnitOfWork_CommitPersists() {
+            // Arrange
+            var unitOfWorkManager = EfCoreUnitOfWorkManager.Create(TestDbContext);
+
+            using (var unitOfWork = unitOfWorkManager.Start()) {
+                using (var nestedScope = unitOfWorkManager.Start()) {
+                    TestDbContext.Add(Tag.CreateBaseTag("tag1"));
+                    nestedScope.Rollback();
+                }
+            }
+
+            // Act
+            using (var unitOfWork = unitOfWorkManager.Start()) {
+                TestDbContext.Add(Tag.CreateBaseTag("tag2"));
+                unitOfWork.Commit();
+            }
+
+            // Assert
+            TestDbContext.ChangeTracker.Clear();
+            Assert.That(TestDbContext.Tags.Count(), Is.EqualTo(1));
         }
 
         [Test]
