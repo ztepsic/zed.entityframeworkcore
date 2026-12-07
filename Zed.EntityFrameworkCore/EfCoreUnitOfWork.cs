@@ -1,5 +1,6 @@
 ﻿using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
+using System.Runtime.CompilerServices;
 using Zed.Transaction;
 
 namespace Zed.EntityFrameworkCore {
@@ -23,6 +24,13 @@ namespace Zed.EntityFrameworkCore {
     /// When false, requires manual transaction start for each operation.</description>
     /// </item>
     /// </list>
+    /// </para>
+    /// <para>
+    /// <b>Nested scopes:</b> only the scope that owns the transaction commits it. A nested scope's
+    /// <see cref="Rollback"/> rolls back the whole unit of work at once (the change tracker and any open
+    /// transaction). After that, the owning scope's <see cref="Commit"/> rolls back and throws
+    /// <see cref="InvalidOperationException"/>, and a new nested scope can't begin. A nested scope that is
+    /// disposed without a commit or a rollback changes nothing.
     /// </para>
     /// </remarks>
     public class EfCoreUnitOfWork : IUnitOfWork, IAsyncDisposable {
@@ -91,6 +99,23 @@ namespace Zed.EntityFrameworkCore {
         /// </summary>
         public bool IsDisposed { get; private set; }
 
+        /// <summary>
+        /// Units of work that a nested scope has rolled back, by their DbContext
+        /// </summary>
+        /// <remarks>
+        /// Every scope of one unit of work shares its DbContext, so the DbContext carries the mark from
+        /// the nested scope that rolled back to the scope that owns the transaction. The table holds its
+        /// keys weakly, so a disposed DbContext leaves no entry behind.
+        /// </remarks>
+        private static readonly ConditionalWeakTable<DbContext, object> rolledBackUnitsOfWork = new();
+
+        private static readonly object RolledBackMark = new();
+
+        /// <summary>
+        /// Gets an indication whether a nested scope has rolled back this unit of work
+        /// </summary>
+        private bool IsRolledBackByNestedScope => rolledBackUnitsOfWork.TryGetValue(dbContext, out _);
+
         #endregion
 
         #region Constructors and Init
@@ -158,7 +183,10 @@ namespace Zed.EntityFrameworkCore {
         /// <summary>
         /// Begins/starts with transaction
         /// </summary>
+        /// <exception cref="InvalidOperationException">Thrown when this is a nested scope and another nested scope has rolled back the unit of work.</exception>
         public virtual void BeginTransaction() {
+            EnsureCanBegin();
+
             if (useExplicitTransaction) {
                 if (!IsTransactionActive) {
                     isTransactionCreated = true;
@@ -186,8 +214,10 @@ namespace Zed.EntityFrameworkCore {
         /// </summary>
         /// <param name="cancellationToken">The cancellation instruction.</param>
         /// <returns>A task representing the asynchronous operation.</returns>
+        /// <exception cref="InvalidOperationException">Thrown when this is a nested scope and another nested scope has rolled back the unit of work.</exception>
         public virtual async Task BeginTransactionAsync(CancellationToken cancellationToken) {
             cancellationToken.ThrowIfCancellationRequested();
+            EnsureCanBegin();
 
             if (useExplicitTransaction) {
                 if (!IsTransactionActive) {
@@ -204,9 +234,15 @@ namespace Zed.EntityFrameworkCore {
         /// <summary>
         /// Commits transaction
         /// </summary>
+        /// <exception cref="InvalidOperationException">Thrown when a nested scope has rolled back the unit of work. The unit of work is rolled back instead of committed.</exception>
         public virtual void Commit() {
             isScopeCompleted = true;
             if (isTransactionCreated) {
+                if (IsRolledBackByNestedScope) {
+                    Rollback();
+                    throw new InvalidOperationException(RolledBackByNestedScopeMessage);
+                }
+
                 DbContext.SaveChanges();
 
                 Transaction?.Commit();
@@ -223,11 +259,17 @@ namespace Zed.EntityFrameworkCore {
         /// </summary>
         /// <param name="cancellationToken">The cancellation instruction.</param>
         /// <returns>A task representing the asynchronous operation.</returns>
+        /// <exception cref="InvalidOperationException">Thrown when a nested scope has rolled back the unit of work. The unit of work is rolled back instead of committed.</exception>
         public virtual async Task CommitAsync(CancellationToken cancellationToken) {
             cancellationToken.ThrowIfCancellationRequested();
 
             isScopeCompleted = true;
             if (isTransactionCreated) {
+                if (IsRolledBackByNestedScope) {
+                    await RollbackAsync(cancellationToken).ConfigureAwait(false);
+                    throw new InvalidOperationException(RolledBackByNestedScopeMessage);
+                }
+
                 await DbContext.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
 
                 if (Transaction != null) {
@@ -289,16 +331,24 @@ namespace Zed.EntityFrameworkCore {
         /// <summary>
         /// Rollbacks transaction
         /// </summary>
+        /// <remarks>
+        /// In a nested scope this rolls back the whole unit of work at once, and the scope that owns the
+        /// transaction then can't commit it: its <see cref="Commit"/> throws.
+        /// </remarks>
         public virtual void Rollback() {
             isScopeCompleted = true;
+            RollbackDbContext();
+            Transaction?.Rollback();
+
             if (isTransactionCreated) {
-                RollbackDbContext();
-                Transaction?.Rollback();
+                ClearRolledBackMark();
 
                 if (isImplicitTransactionsEnabled) {
                     isScopeCompleted = false;
                     BeginTransaction();
                 }
+            } else {
+                MarkRolledBack();
             }
         }
 
@@ -307,24 +357,51 @@ namespace Zed.EntityFrameworkCore {
         /// </summary>
         /// <param name="cancellationToken">The cancellation instruction.</param>
         /// <returns>A task representing the asynchronous operation.</returns>
+        /// <remarks>
+        /// In a nested scope this rolls back the whole unit of work at once, and the scope that owns the
+        /// transaction then can't commit it: its <see cref="CommitAsync(CancellationToken)"/> throws.
+        /// </remarks>
         public virtual async Task RollbackAsync(CancellationToken cancellationToken) {
             cancellationToken.ThrowIfCancellationRequested();
 
             isScopeCompleted = true;
+            RollbackDbContext();
+
+            if (Transaction != null) {
+                await Transaction.RollbackAsync(cancellationToken).ConfigureAwait(false);
+            }
+
             if (isTransactionCreated) {
-
-                RollbackDbContext();
-
-                if (Transaction != null) {
-                    await Transaction.RollbackAsync(cancellationToken).ConfigureAwait(false);
-                }
+                ClearRolledBackMark();
 
                 if (isImplicitTransactionsEnabled) {
                     isScopeCompleted = false;
                     await BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
                 }
+            } else {
+                MarkRolledBack();
             }
         }
+
+        /// <summary>
+        /// Throws when a nested scope begins in a unit of work that another nested scope has rolled back.
+        /// A root scope starts a new unit of work, so it clears the mark instead.
+        /// </summary>
+        private void EnsureCanBegin() {
+            if (isRootScope) {
+                ClearRolledBackMark();
+            } else if (IsRolledBackByNestedScope) {
+                throw new InvalidOperationException(
+                    "A nested unit of work scope can't begin: another nested scope has rolled back the unit of work.");
+            }
+        }
+
+        private void MarkRolledBack() => rolledBackUnitsOfWork.AddOrUpdate(dbContext, RolledBackMark);
+
+        private void ClearRolledBackMark() => rolledBackUnitsOfWork.Remove(dbContext);
+
+        private const string RolledBackByNestedScopeMessage =
+            "The unit of work can't be committed: a nested scope has rolled it back.";
 
         /// <summary>
         /// Rollbacks transaction
@@ -345,7 +422,9 @@ namespace Zed.EntityFrameworkCore {
         protected virtual void Dispose(bool disposing) {
             if (disposing) {
 
-                if (!isScopeCompleted && Transaction != null) {
+                // Only the scope that owns the transaction rolls back on dispose. A nested scope disposed
+                // without Commit (a read-only scope, or one an exception left) leaves the decision to it.
+                if (!isScopeCompleted && isTransactionCreated && Transaction != null) {
                     Rollback();
                 }
 
@@ -370,7 +449,7 @@ namespace Zed.EntityFrameworkCore {
         protected virtual async ValueTask DisposeAsync(bool disposing) {
             if (disposing) {
 
-                if (!isScopeCompleted && Transaction != null) {
+                if (!isScopeCompleted && isTransactionCreated && Transaction != null) {
                     await RollbackAsync(CancellationToken.None).ConfigureAwait(false);
                 }
 
