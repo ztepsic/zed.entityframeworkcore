@@ -85,6 +85,12 @@ namespace Zed.EntityFrameworkCore {
         /// </summary>
         public bool IsImplicitTransactionsEnabled => isImplicitTransactionsEnabled;
 
+        /// <summary>
+        /// Gets an indication whether this scope has been disposed.
+        /// <see cref="EfCoreUnitOfWorkManager"/> starts a new root scope once the current root scope is disposed.
+        /// </summary>
+        public bool IsDisposed { get; private set; }
+
         #endregion
 
         #region Constructors and Init
@@ -331,6 +337,7 @@ namespace Zed.EntityFrameworkCore {
         /// <inheritdoc/>
         public void Dispose() {
             Dispose(true);
+            IsDisposed = true;
             GC.SuppressFinalize(this);
         }
 
@@ -351,6 +358,7 @@ namespace Zed.EntityFrameworkCore {
         /// <inheritdoc/>
         public async ValueTask DisposeAsync() {
             await DisposeAsync(true).ConfigureAwait(false);
+            IsDisposed = true;
             GC.SuppressFinalize(this);
         }
 
